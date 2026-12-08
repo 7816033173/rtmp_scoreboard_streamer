@@ -83,6 +83,19 @@ class RtmpScoreboardStreamer {
 
   Future<void> switchCamera() => _methods.invokeMethod('switchCamera');
 
+  /// Zooms the camera (pinch zoom). [level] 1.0 = no zoom; it is kept inside the camera's range.
+  /// Returns the zoom actually applied. The zoom is in the outgoing video too.
+  Future<double> setZoom(double level) async =>
+      ((await _methods.invokeMethod<num>('setZoom', {'level': level})) ?? 1).toDouble();
+
+  /// The current camera's zoom range: {'min', 'max', 'current'} (1.0 = no zoom).
+  /// Changes after [switchCamera].
+  Future<({double min, double max, double current})> getZoomRange() async {
+    final m = await _methods.invokeMapMethod<String, dynamic>('getZoomRange') ?? const {};
+    double v(String k, double d) => (m[k] as num?)?.toDouble() ?? d;
+    return (min: v('min', 1), max: v('max', 1), current: v('current', 1));
+  }
+
   /// Mutes or unmutes the microphone in the outgoing stream.
   Future<void> setMuted(bool muted) => _methods.invokeMethod('setMuted', {'muted': muted});
 

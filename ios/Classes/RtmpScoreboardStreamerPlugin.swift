@@ -80,6 +80,10 @@ public class RtmpScoreboardStreamerPlugin: NSObject, FlutterPlugin, FlutterStrea
         case "setMuted":
           await controller.setMuted(args["muted"] as? Bool ?? false)
           result(nil)
+        case "setZoom":
+          result(try await controller.setZoom(args["level"] as? Double ?? 1))
+        case "getZoomRange":
+          result(await controller.zoomRange())
         case "setOverlay":
           guard let id = args["id"] as? String,
                 let png = (args["png"] as? FlutterStandardTypedData)?.data
@@ -205,6 +209,8 @@ actor StreamController {
 
   private var prepared = false
   private var front = false
+  // The camera in use, kept for pinch zoom (videoZoomFactor).
+  private var videoDevice: AVCaptureDevice?
   private var size = CGSize(width: 1280, height: 720)
   private var bitrate = 2_500_000
   private var fillPreview = false
@@ -257,14 +263,34 @@ actor StreamController {
     await overlayLayers().configure(mixer: mixer, size: size)
 
     try await mixer.attachAudio(AVCaptureDevice.default(for: .audio))
-    try await mixer.attachVideo(Self.camera(front: front))
+    videoDevice = Self.camera(front: front)
+    try await mixer.attachVideo(videoDevice)
     prepared = true
   }
 
   func switchCamera() async throws {
     guard prepared else { throw PluginError.notReady("call initPreview first") }
     front.toggle()
-    try await mixer.attachVideo(Self.camera(front: front))
+    videoDevice = Self.camera(front: front)
+    try await mixer.attachVideo(videoDevice)
+  }
+
+  /// Pinch zoom: clamps to the camera's range (at most 10x) and returns the zoom applied.
+  func setZoom(_ level: Double) throws -> Double {
+    guard prepared, let device = videoDevice else { throw PluginError.notReady("call initPreview first") }
+    let upper = min(device.activeFormat.videoMaxZoomFactor, 10)
+    let zoom = max(device.minAvailableVideoZoomFactor, min(CGFloat(level), upper))
+    try device.lockForConfiguration()
+    device.videoZoomFactor = zoom
+    device.unlockForConfiguration()
+    return Double(zoom)
+  }
+
+  func zoomRange() -> [String: Double] {
+    guard let device = videoDevice else { return ["min": 1, "max": 1, "current": 1] }
+    return ["min": Double(device.minAvailableVideoZoomFactor),
+            "max": Double(min(device.activeFormat.videoMaxZoomFactor, 10)),
+            "current": Double(device.videoZoomFactor)]
   }
 
   func setMuted(_ muted: Bool) async {

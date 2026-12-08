@@ -109,6 +109,23 @@ class StreamManager(private val context: Context) : ConnectChecker {
         (stream.videoSource as? Camera2Source)?.switchCamera()
     }
 
+    /** Pinch zoom: clamps [level] to the camera's range and returns the zoom applied. */
+    fun setZoom(level: Float): Float {
+        val src = stream.videoSource as? Camera2Source ?: return 1f
+        val range = src.getZoomRange()
+        val z = level.coerceIn(range.lower, range.upper)
+        src.setZoom(z)
+        return z
+    }
+
+    fun zoomRange(): Map<String, Double> {
+        val src = stream.videoSource as? Camera2Source
+            ?: return mapOf("min" to 1.0, "max" to 1.0, "current" to 1.0)
+        val range = src.getZoomRange()
+        return mapOf("min" to range.lower.toDouble(), "max" to range.upper.toDouble(),
+            "current" to src.getZoom().toDouble())
+    }
+
     fun setMuted(muted: Boolean) {
         val mic = stream.audioSource as? MicrophoneSource ?: return
         if (muted) mic.mute() else mic.unMute()

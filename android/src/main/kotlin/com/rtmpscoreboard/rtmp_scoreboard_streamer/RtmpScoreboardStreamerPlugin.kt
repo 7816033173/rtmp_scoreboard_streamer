@@ -77,6 +77,10 @@ class RtmpScoreboardStreamerPlugin : FlutterPlugin, MethodCallHandler {
                     mgr().switchCamera()
                     result.success(null)
                 }
+                "setZoom" -> {
+                    result.success(mgr().setZoom((call.argument<Double>("level") ?: 1.0).toFloat()).toDouble())
+                }
+                "getZoomRange" -> result.success(mgr().zoomRange())
                 "setMuted" -> {
                     mgr().setMuted(call.argument<Boolean>("muted") ?: false)
                     result.success(null)
