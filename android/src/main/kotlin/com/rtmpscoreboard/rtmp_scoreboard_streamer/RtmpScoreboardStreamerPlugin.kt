@@ -114,6 +114,7 @@ class RtmpScoreboardStreamerPlugin : FlutterPlugin, MethodCallHandler {
                     mgr().playReplay(
                         call.argument<Int>("seconds") ?: 20,
                         (call.argument<Double>("speed") ?: 1.0).toFloat(),
+                        (call.argument<Int>("skipEndMs") ?: 0).toLong(),
                     )
                 )
                 "stopReplay" -> {

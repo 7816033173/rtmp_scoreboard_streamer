@@ -166,9 +166,11 @@ class RtmpScoreboardStreamer {
   Future<void> stopReplayBuffer() => _methods.invokeMethod('stopReplayBuffer');
 
   /// Plays the last [seconds] into the stream at [speed] (1.0 normal, 0.5 slow motion).
+  /// [skipEnd] leaves out the newest part (e.g. a graphic shown just before the replay).
   /// Returns false if nothing is recorded yet. Ends with a 'replayEnded' event.
-  Future<bool> playReplay({int seconds = 20, double speed = 1.0}) async =>
-      await _methods.invokeMethod<bool>('playReplay', {'seconds': seconds, 'speed': speed}) ?? false;
+  Future<bool> playReplay({int seconds = 20, double speed = 1.0, Duration skipEnd = Duration.zero}) async =>
+      await _methods.invokeMethod<bool>('playReplay',
+          {'seconds': seconds, 'speed': speed, 'skipEndMs': skipEnd.inMilliseconds}) ?? false;
 
   /// Ends a running replay early.
   Future<void> stopReplay() => _methods.invokeMethod('stopReplay');

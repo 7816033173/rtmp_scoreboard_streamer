@@ -117,7 +117,8 @@ public class RtmpScoreboardStreamerPlugin: NSObject, FlutterPlugin, FlutterStrea
         case "playReplay":
           result(await controller.playReplay(
             seconds: args["seconds"] as? Int ?? 20,
-            speed: args["speed"] as? Double ?? 1
+            speed: args["speed"] as? Double ?? 1,
+            skipEndMs: args["skipEndMs"] as? Int ?? 0
           ))
         case "stopReplay":
           await controller.stopReplay()
@@ -482,7 +483,7 @@ actor StreamController {
   private func startSegment() async {
     guard replayBuffer, !replaying, let recorder else { return }
     // Three file names in turn: the one being written and the two newest finished ones.
-    let url = replayDir().appendingPathComponent("seg\(segIndex % 3).mp4")
+    let url = replayDir().appendingPathComponent("seg\(segIndex % 4).mp4")
     segIndex += 1
     finished.removeAll { $0 == url }
     try? FileManager.default.removeItem(at: url)
@@ -508,7 +509,7 @@ actor StreamController {
     segmentURL = nil
     _ = try? await recorder.stopRecording()
     finished.append(url)
-    while finished.count > 2 { finished.removeFirst() }
+    while finished.count > 3 { finished.removeFirst() }
   }
 
   private func rotateSegment() async {
@@ -518,21 +519,29 @@ actor StreamController {
 
   /// Plays the last `seconds` into the stream at `speed` (1 normal, 0.5 slow motion). Only the
   /// overlay "replay" is drawn meanwhile. Returns false when nothing is recorded yet.
-  func playReplay(seconds: Int, speed: Double) async -> Bool {
+  /// `skipEndMs` leaves out the newest part (e.g. the graphic shown just before the replay).
+  func playReplay(seconds: Int, speed: Double, skipEndMs: Int = 0) async -> Bool {
     guard replayBuffer, !replaying, stream != nil else { return false }
     guard segmentURL != nil || !finished.isEmpty else { return false }
     await finishSegment()
     var remaining = Double(seconds)
-    var clips: [(URL, Double)] = []
+    var skip = max(0, Double(skipEndMs) / 1000)
+    var clips: [(URL, Double, Double)] = []
     for url in finished.reversed() {
       if remaining <= 0 { break }
       let duration = AVURLAsset(url: url).duration.seconds
       guard duration.isFinite, duration > 0 else { continue }
-      if duration <= remaining {
-        clips.insert((url, 0), at: 0)
-        remaining -= duration
+      var end = duration
+      if skip > 0 {
+        if skip >= duration { skip -= duration; continue }
+        end = duration - skip
+        skip = 0
+      }
+      if end <= remaining {
+        clips.insert((url, 0, end), at: 0)
+        remaining -= end
       } else {
-        clips.insert((url, duration - remaining), at: 0)
+        clips.insert((url, end - remaining, end), at: 0)
         remaining = 0
       }
     }
@@ -577,8 +586,8 @@ actor StreamController {
 
   /// Reads the clips and appends their frames to the mixer in real time (divided by `rate`),
   /// stamped with the host clock like camera frames.
-  private static func feed(clips: [(URL, Double)], rate: Double, mixer: MediaMixer) async {
-    for (url, start) in clips {
+  private static func feed(clips: [(URL, Double, Double)], rate: Double, mixer: MediaMixer) async {
+    for (url, start, end) in clips {
       if Task.isCancelled { return }
       let asset = AVURLAsset(url: url)
       guard let track = asset.tracks(withMediaType: .video).first,
@@ -591,7 +600,8 @@ actor StreamController {
       output.alwaysCopiesSampleData = false
       guard reader.canAdd(output) else { continue }
       reader.add(output)
-      reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: .positiveInfinity)
+      reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                     duration: CMTime(seconds: max(0.1, end - start), preferredTimescale: 600))
       guard reader.startReading() else { continue }
       let began = CACurrentMediaTime()
       var first: Double?

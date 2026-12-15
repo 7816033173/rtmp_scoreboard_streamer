@@ -17,6 +17,7 @@ import com.pedro.library.base.recording.RecordController
 import com.pedro.library.generic.GenericStream
 import com.pedro.library.util.BitrateAdapter
 import java.io.File
+import java.util.concurrent.Executors
 import io.flutter.plugin.common.EventChannel
 
 /**
@@ -74,6 +75,8 @@ class StreamManager(private val context: Context) : ConnectChecker {
     private var segFile: File? = null
     private val finished = ArrayDeque<File>()
     private val rotate = Runnable { rotateSegment() }
+    // Recording start/stop block until the file is written: they run here, never on the main thread.
+    private val recIo = Executors.newSingleThreadExecutor { r -> Thread(r, "replay-record").apply { isDaemon = true } }
     private val recordListener = object : RecordController.Listener {
         override fun onStatusChange(status: RecordController.Status) {}
     }
@@ -127,7 +130,7 @@ class StreamManager(private val context: Context) : ConnectChecker {
         gl.setPreviewIsPortrait(false)
         gl.setStreamRotation(0)
         gl.setPreviewRotation(0)
-        stream.setOrientation(270)
+        stream.setOrientation(CAMERA_ORIENTATION)
         prepared = true
         selectCamera(front)
     }
@@ -320,37 +323,46 @@ class StreamManager(private val context: Context) : ConnectChecker {
         replayBuffer = false
         main.removeCallbacks(rotate)
         if (replaying) endReplay(notify = true)
-        runCatching { if (stream.isRecording) stream.stopRecord() }
         segFile = null
         finished.clear()
-        replayDir.listFiles()?.forEach { it.delete() }
+        recIo.execute {
+            runCatching { if (stream.isRecording) stream.stopRecord() }
+            replayDir.listFiles()?.forEach { it.delete() }
+        }
     }
 
     private fun startSegment() {
         if (!replayBuffer || replaying || !stream.isStreaming) return
         // Three file names in turn: the one being written and the two newest finished ones.
-        val f = File(replayDir, "seg${segIndex++ % 3}.mp4")
+        val f = File(replayDir, "seg${segIndex++ % 4}.mp4")
         finished.remove(f)
-        f.delete()
-        try {
-            stream.startRecord(f.absolutePath, listener = recordListener)
-            segFile = f
-        } catch (t: Throwable) {
-            Log.w(TAG, "replay record failed", t)
-            segFile = null
-            return
+        segFile = f
+        recIo.execute {
+            try {
+                f.delete()
+                if (stream.isStreaming) stream.startRecord(f.absolutePath, listener = recordListener)
+            } catch (t: Throwable) {
+                Log.w(TAG, "replay record failed", t)
+                main.post { if (segFile == f) segFile = null }
+            }
         }
         main.removeCallbacks(rotate)
         main.postDelayed(rotate, SEGMENT_MS)
     }
 
-    private fun finishSegment() {
+    /** Closes the file being written; [after] runs on the main thread once it is saved. */
+    private fun finishSegment(after: (() -> Unit)? = null) {
         main.removeCallbacks(rotate)
-        val f = segFile ?: return
+        val f = segFile
         segFile = null
-        runCatching { if (stream.isRecording) stream.stopRecord() }
-        finished.addLast(f)
-        while (finished.size > 2) finished.removeFirst()
+        if (f != null) {
+            finished.addLast(f)
+            while (finished.size > 3) finished.removeFirst()
+        }
+        recIo.execute {
+            runCatching { if (stream.isRecording) stream.stopRecord() }
+            if (after != null) main.post(after)
+        }
     }
 
     private fun rotateSegment() {
@@ -363,13 +375,12 @@ class StreamManager(private val context: Context) : ConnectChecker {
      * 0.5 = slow motion). Only the overlay named "replay" stays on top during the replay.
      * Returns false when nothing is recorded yet. Ends with a "replayEnded" event.
      */
-    fun playReplay(seconds: Int, speed: Float): Boolean {
+    fun playReplay(seconds: Int, speed: Float, skipEndMs: Long = 0): Boolean {
         if (replaying || !replayBuffer || !stream.isStreaming) return false
         if (segFile == null && finished.isEmpty()) return false
-        finishSegment()
         replaying = true
-        // Give the muxer a moment to finish writing the file.
-        main.postDelayed({ beginReplay(seconds, speed) }, 350)
+        // Starts once the current file is saved (plus a moment for the muxer to close it).
+        finishSegment { main.postDelayed({ beginReplay(seconds, speed, skipEndMs) }, 200) }
         return true
     }
 
@@ -382,16 +393,24 @@ class StreamManager(private val context: Context) : ConnectChecker {
         } catch (_: Throwable) { 0 } finally { runCatching { r.release() } }
     }
 
-    private fun beginReplay(seconds: Int, speed: Float) {
+    /** [skipEndMs] leaves out the newest part (e.g. the graphic shown just before the replay). */
+    private fun beginReplay(seconds: Int, speed: Float, skipEndMs: Long) {
         if (!replaying) return
         var remaining = seconds * 1000L
-        val clips = ArrayDeque<Pair<File, Long>>()
+        var skip = skipEndMs.coerceAtLeast(0)
+        val clips = ArrayDeque<ReplaySource.Clip>()
         for (f in finished.reversed()) {
             if (remaining <= 0) break
             val d = durationMs(f)
             if (d <= 0) continue
-            if (d <= remaining) { clips.addFirst(f to 0L); remaining -= d }
-            else { clips.addFirst(f to (d - remaining)); remaining = 0 }
+            var end = d
+            if (skip > 0) {
+                if (skip >= d) { skip -= d; continue }
+                end = d - skip
+                skip = 0
+            }
+            if (end <= remaining) { clips.addFirst(ReplaySource.Clip(f, 0, if (end < d) end else -1)); remaining -= end }
+            else { clips.addFirst(ReplaySource.Clip(f, end - remaining, if (end < d) end else -1)); remaining = 0 }
         }
         if (clips.isEmpty()) {
             replaying = false
@@ -401,6 +420,7 @@ class StreamManager(private val context: Context) : ConnectChecker {
         }
         showOnlyLayer(REPLAY_LAYER)
         try {
+            // ReplaySource reports 0° itself (changeVideoSource applies the source's orientation).
             stream.changeVideoSource(ReplaySource(clips.toList(), speed) { main.post { endReplay(notify = true) } })
             emit(mapOf("type" to "replayStarted", "ms" to (seconds * 1000L - remaining)))
         } catch (t: Throwable) {
@@ -418,6 +438,8 @@ class StreamManager(private val context: Context) : ConnectChecker {
         try {
             val cam = Camera2Source(context)
             stream.changeVideoSource(cam)
+            // changeVideoSource resets the orientation; set the camera's turn again after it.
+            stream.setOrientation(CAMERA_ORIENTATION)
             val front = wantFront
             val zoom = zoomLevel
             main.postDelayed({
@@ -475,5 +497,6 @@ class StreamManager(private val context: Context) : ConnectChecker {
         private const val SEGMENT_MS = 15_000L
         /** The overlay id that stays visible during a replay (the REPLAY badge). */
         const val REPLAY_LAYER = "replay"
+        const val CAMERA_ORIENTATION = 270
     }
 }
