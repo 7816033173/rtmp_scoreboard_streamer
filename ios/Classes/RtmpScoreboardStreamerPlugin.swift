@@ -107,6 +107,21 @@ public class RtmpScoreboardStreamerPlugin: NSObject, FlutterPlugin, FlutterStrea
         case "release":
           await controller.release()
           result(nil)
+        case "replaySupported":
+          result(true)
+        case "startReplayBuffer":
+          result(await controller.startReplayBuffer())
+        case "stopReplayBuffer":
+          await controller.stopReplayBuffer()
+          result(nil)
+        case "playReplay":
+          result(await controller.playReplay(
+            seconds: args["seconds"] as? Int ?? 20,
+            speed: args["speed"] as? Double ?? 1
+          ))
+        case "stopReplay":
+          await controller.stopReplay()
+          result(nil)
         default:
           result(FlutterMethodNotImplemented)
         }
@@ -214,6 +229,21 @@ actor StreamController {
   private var size = CGSize(width: 1280, height: 720)
   private var bitrate = 2_500_000
   private var fillPreview = false
+  private var zoomLevel: CGFloat = 1
+
+  // Network: upload speed reported about once a second; the bitrate adapts on a weak network.
+  private var statsTask: Task<Void, Never>?
+
+  // Instant replay: the mixed video (camera + overlays) is recorded into short rolling files.
+  // A replay detaches the camera and feeds the last seconds into the mixer, then the camera returns.
+  private var recorder: HKStreamRecorder?
+  private var replayBuffer = false
+  private var replaying = false
+  private var segmentURL: URL?
+  private var finished: [URL] = []
+  private var segIndex = 0
+  private var rotateTask: Task<Void, Never>?
+  private var replayTask: Task<Void, Never>?
 
   private func emit(_ event: [String: Any]) {
     onEvent?(event)
@@ -273,6 +303,7 @@ actor StreamController {
     front.toggle()
     videoDevice = Self.camera(front: front)
     try await mixer.attachVideo(videoDevice)
+    zoomLevel = 1
   }
 
   /// Pinch zoom: clamps to the camera's range (at most 10x) and returns the zoom applied.
@@ -283,6 +314,7 @@ actor StreamController {
     try device.lockForConfiguration()
     device.videoZoomFactor = zoom
     device.unlockForConfiguration()
+    zoomLevel = zoom
     return Double(zoom)
   }
 
@@ -334,6 +366,7 @@ actor StreamController {
     settings.videoSize = size
     settings.bitRate = bitrate
     await stream.setVideoSettings(settings)
+    await stream.setBitrateStorategy(HKStreamVideoAdaptiveBitRateStrategy(mamimumVideoBitrate: bitrate))
     await mixer.addOutput(stream)
 
     statusTask = Task { [weak self] in
@@ -352,6 +385,7 @@ actor StreamController {
       _ = try await connection.connect(base)
       _ = try await stream.publish(key)
       emit(["type": "connected"])
+      startStats(maxRate: bitrate)
     } catch {
       await stopStream()
       emit(["type": "disconnected", "reason": "\(error)"])
@@ -359,7 +393,28 @@ actor StreamController {
     }
   }
 
+  private func currentStream() -> RTMPStream? { stream }
+
+  private func startStats(maxRate: Int) {
+    statsTask?.cancel()
+    statsTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        guard let self, let s = await self.currentStream() else { return }
+        let bytes = await s.info.currentBytesPerSecond
+        let target = await s.videoSettings.bitRate
+        await self.emit([
+          "type": "stats", "bitrate": bytes * 8, "target": target,
+          "max": maxRate, "congested": target < maxRate
+        ])
+      }
+    }
+  }
+
   func stopStream() async {
+    statsTask?.cancel()
+    statsTask = nil
+    await stopReplayBuffer()
     statusTask?.cancel()
     statusTask = nil
     if let stream {
@@ -385,6 +440,190 @@ actor StreamController {
     await overlayLayers().clear(mixer: mixer)
   }
 
+  // MARK: Instant replay
+
+  private func replayDir() -> URL {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("replay", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  /// Starts keeping the last seconds of the outgoing video. Call once the stream is connected.
+  func startReplayBuffer() async -> Bool {
+    guard prepared, stream != nil else { return false }
+    if recorder == nil {
+      let created = HKStreamRecorder()
+      recorder = created
+      await mixer.addOutput(created)
+    }
+    replayBuffer = true
+    if segmentURL == nil && !replaying { await startSegment() }
+    return true
+  }
+
+  func stopReplayBuffer() async {
+    replayBuffer = false
+    rotateTask?.cancel()
+    rotateTask = nil
+    if replaying {
+      replayTask?.cancel()
+      await endReplay()
+    }
+    if let recorder {
+      if segmentURL != nil { _ = try? await recorder.stopRecording() }
+      await mixer.removeOutput(recorder)
+    }
+    recorder = nil
+    segmentURL = nil
+    finished.removeAll()
+    try? FileManager.default.removeItem(at: replayDir())
+  }
+
+  private func startSegment() async {
+    guard replayBuffer, !replaying, let recorder else { return }
+    // Three file names in turn: the one being written and the two newest finished ones.
+    let url = replayDir().appendingPathComponent("seg\(segIndex % 3).mp4")
+    segIndex += 1
+    finished.removeAll { $0 == url }
+    try? FileManager.default.removeItem(at: url)
+    do {
+      try await recorder.startRecording(url)
+      segmentURL = url
+    } catch {
+      segmentURL = nil
+      return
+    }
+    rotateTask?.cancel()
+    rotateTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 15_000_000_000)
+      if Task.isCancelled { return }
+      await self?.rotateSegment()
+    }
+  }
+
+  private func finishSegment() async {
+    rotateTask?.cancel()
+    rotateTask = nil
+    guard let url = segmentURL, let recorder else { return }
+    segmentURL = nil
+    _ = try? await recorder.stopRecording()
+    finished.append(url)
+    while finished.count > 2 { finished.removeFirst() }
+  }
+
+  private func rotateSegment() async {
+    await finishSegment()
+    await startSegment()
+  }
+
+  /// Plays the last `seconds` into the stream at `speed` (1 normal, 0.5 slow motion). Only the
+  /// overlay "replay" is drawn meanwhile. Returns false when nothing is recorded yet.
+  func playReplay(seconds: Int, speed: Double) async -> Bool {
+    guard replayBuffer, !replaying, stream != nil else { return false }
+    guard segmentURL != nil || !finished.isEmpty else { return false }
+    await finishSegment()
+    var remaining = Double(seconds)
+    var clips: [(URL, Double)] = []
+    for url in finished.reversed() {
+      if remaining <= 0 { break }
+      let duration = AVURLAsset(url: url).duration.seconds
+      guard duration.isFinite, duration > 0 else { continue }
+      if duration <= remaining {
+        clips.insert((url, 0), at: 0)
+        remaining -= duration
+      } else {
+        clips.insert((url, duration - remaining), at: 0)
+        remaining = 0
+      }
+    }
+    if clips.isEmpty {
+      await startSegment()
+      return false
+    }
+    replaying = true
+    await overlayLayers().showOnly(Self.replayLayer)
+    try? await mixer.attachVideo(nil)
+    let mixer = self.mixer
+    let rate = speed > 0 ? speed : 1
+    replayTask = Task { [weak self] in
+      await Self.feed(clips: clips, rate: rate, mixer: mixer)
+      await self?.endReplay()
+    }
+    emit(["type": "replayStarted", "ms": Int((Double(seconds) - remaining) * 1000)])
+    return true
+  }
+
+  /// Ends a running replay early (the camera comes back).
+  func stopReplay() async {
+    guard replaying else { return }
+    replayTask?.cancel()
+    await endReplay()
+  }
+
+  private func endReplay() async {
+    guard replaying else { return }
+    replaying = false
+    replayTask = nil
+    let zoom = zoomLevel
+    videoDevice = Self.camera(front: front)
+    try? await mixer.attachVideo(videoDevice)
+    if zoom > 1 { _ = try? setZoom(Double(zoom)) }
+    await overlayLayers().showOnly(nil)
+    emit(["type": "replayEnded"])
+    await startSegment()
+  }
+
+  static let replayLayer = "replay"
+
+  /// Reads the clips and appends their frames to the mixer in real time (divided by `rate`),
+  /// stamped with the host clock like camera frames.
+  private static func feed(clips: [(URL, Double)], rate: Double, mixer: MediaMixer) async {
+    for (url, start) in clips {
+      if Task.isCancelled { return }
+      let asset = AVURLAsset(url: url)
+      guard let track = asset.tracks(withMediaType: .video).first,
+            let reader = try? AVAssetReader(asset: asset)
+      else { continue }
+      let output = AVAssetReaderTrackOutput(
+        track: track,
+        outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_32BGRA)]
+      )
+      output.alwaysCopiesSampleData = false
+      guard reader.canAdd(output) else { continue }
+      reader.add(output)
+      reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: .positiveInfinity)
+      guard reader.startReading() else { continue }
+      let began = CACurrentMediaTime()
+      var first: Double?
+      while !Task.isCancelled, let sample = output.copyNextSampleBuffer() {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+        let base = first ?? pts
+        first = base
+        let wait = began + (pts - base) / rate - CACurrentMediaTime()
+        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+        if let fresh = retime(sample) { await mixer.append(fresh) }
+      }
+      reader.cancelReading()
+    }
+  }
+
+  private static func retime(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
+    var timing = CMSampleTimingInfo(
+      duration: CMSampleBufferGetDuration(sample),
+      presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+      decodeTimeStamp: .invalid
+    )
+    var out: CMSampleBuffer?
+    let status = CMSampleBufferCreateCopyWithNewTiming(
+      allocator: kCFAllocatorDefault,
+      sampleBuffer: sample,
+      sampleTimingEntryCount: 1,
+      sampleTimingArray: &timing,
+      sampleBufferOut: &out
+    )
+    return status == noErr ? out : nil
+  }
+
   // MARK: Teardown
 
   func release() async {
@@ -406,6 +645,13 @@ actor StreamController {
 final class OverlayLayers {
   private var objects: [String: ImageScreenObject] = [:]
   private var frame = CGSize(width: 1280, height: 720)
+  // During a replay only this overlay is drawn (nil = all overlays).
+  private var onlyId: String?
+
+  func showOnly(_ id: String?) {
+    onlyId = id
+    for (key, object) in objects { object.isVisible = id == nil || key == id }
+  }
 
   func configure(mixer: MediaMixer, size: CGSize) async {
     frame = size
@@ -439,6 +685,7 @@ final class OverlayLayers {
     object.horizontalAlignment = Self.horizontal(anchor)
     object.verticalAlignment = Self.vertical(anchor)
     object.layoutMargin = UIEdgeInsets(top: marginY, left: marginX, bottom: marginY, right: marginX)
+    object.isVisible = onlyId == nil || onlyId == id
     object.invalidateLayout()
   }
 

@@ -6,17 +6,33 @@ import 'package:flutter/widgets.dart';
 
 /// A status event from the native streaming layer.
 class RtmpEvent {
-  const RtmpEvent(this.type, {this.code, this.message});
+  const RtmpEvent(this.type, {this.code, this.message, this.data = const {}});
 
-  /// One of: previewBound, previewUnbound, connected, disconnected, error.
+  /// One of: previewBound, previewUnbound, connected, disconnected, error,
+  /// stats (about once a second while live: [bitrate], [targetBitrate], [congested]),
+  /// replayStarted, replayEnded.
   final String type;
   final String? code;
   final String? message;
+  final Map<dynamic, dynamic> data;
+
+  /// stats: bits per second actually sent.
+  int get bitrate => (data['bitrate'] as num?)?.toInt() ?? 0;
+
+  /// stats: the video bitrate the encoder is set to now (drops on a weak network).
+  int get targetBitrate => (data['target'] as num?)?.toInt() ?? 0;
+
+  /// stats: the highest video bitrate (the one given to initPreview).
+  int get maxBitrate => (data['max'] as num?)?.toInt() ?? 0;
+
+  /// stats: data is piling up because the network is too slow.
+  bool get congested => data['congested'] == true;
 
   factory RtmpEvent.fromMap(Map<dynamic, dynamic> map) => RtmpEvent(
         map['type'] as String,
         code: map['code'] as String?,
         message: (map['message'] ?? map['reason']) as String?,
+        data: map,
       );
 
   @override
@@ -128,6 +144,34 @@ class RtmpScoreboardStreamer {
   Future<void> clearOverlays() => _methods.invokeMethod('clearOverlays');
 
   Future<void> release() => _methods.invokeMethod('release');
+
+  // ── Instant replay ──
+  // The outgoing video (with overlays) is kept for the last ~30 seconds while live. A replay plays
+  // the last seconds into the stream, then the camera comes back. Only the overlay with id
+  // 'replay' is drawn during a replay (use it for a REPLAY badge).
+
+  /// Whether this platform supports instant replay.
+  Future<bool> replaySupported() async {
+    try {
+      return await _methods.invokeMethod<bool>('replaySupported') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Starts keeping the last seconds of video. Call after the 'connected' event.
+  Future<bool> startReplayBuffer() async =>
+      await _methods.invokeMethod<bool>('startReplayBuffer') ?? false;
+
+  Future<void> stopReplayBuffer() => _methods.invokeMethod('stopReplayBuffer');
+
+  /// Plays the last [seconds] into the stream at [speed] (1.0 normal, 0.5 slow motion).
+  /// Returns false if nothing is recorded yet. Ends with a 'replayEnded' event.
+  Future<bool> playReplay({int seconds = 20, double speed = 1.0}) async =>
+      await _methods.invokeMethod<bool>('playReplay', {'seconds': seconds, 'speed': speed}) ?? false;
+
+  /// Ends a running replay early.
+  Future<void> stopReplay() => _methods.invokeMethod('stopReplay');
 }
 
 /// The live camera preview. Place it in the tree after calling [RtmpScoreboardStreamer.initPreview].

@@ -2,6 +2,7 @@ package com.rtmpscoreboard.rtmp_scoreboard_streamer
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -12,7 +13,10 @@ import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.sources.video.Camera2Source
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.encoder.utils.gl.AspectRatioMode
+import com.pedro.library.base.recording.RecordController
 import com.pedro.library.generic.GenericStream
+import com.pedro.library.util.BitrateAdapter
+import java.io.File
 import io.flutter.plugin.common.EventChannel
 
 /**
@@ -49,6 +53,31 @@ class StreamManager(private val context: Context) : ConnectChecker {
 
     private val layers = LinkedHashMap<String, Layer>()
 
+    // Camera state kept so a new camera after an instant replay comes back the same.
+    private var wantFront = false
+    private var zoomLevel = 1f
+
+    // Adaptive bitrate: on a weak network the video quality drops instead of the stream stalling.
+    private var maxBitrate = 2_500_000
+    @Volatile private var currentBitrate = 2_500_000
+    private val bitrateAdapter = BitrateAdapter(BitrateAdapter.Listener { b ->
+        currentBitrate = b
+        main.post { runCatching { stream.setVideoBitrateOnFly(b) } }
+    })
+
+    // Instant replay: the outgoing video (with its overlays) is recorded into short rolling
+    // files; a replay swaps the camera for a player of the last seconds, then the camera returns.
+    private val replayDir by lazy { File(context.cacheDir, "replay").apply { mkdirs() } }
+    private var replayBuffer = false
+    private var replaying = false
+    private var segIndex = 0
+    private var segFile: File? = null
+    private val finished = ArrayDeque<File>()
+    private val rotate = Runnable { rotateSegment() }
+    private val recordListener = object : RecordController.Listener {
+        override fun onStatusChange(status: RecordController.Status) {}
+    }
+
     fun setSink(s: EventChannel.EventSink?) {
         sink = s
         if (s != null) {
@@ -77,6 +106,10 @@ class StreamManager(private val context: Context) : ConnectChecker {
     fun prepare(width: Int, height: Int, fps: Int, bitrate: Int, front: Boolean, fill: Boolean = false) {
         encW = width
         encH = height
+        maxBitrate = bitrate
+        currentBitrate = bitrate
+        bitrateAdapter.setMaxBitrate(bitrate)
+        wantFront = front
         stream.getGlInterface().setAspectRatioMode(if (fill) AspectRatioMode.Fill else AspectRatioMode.Adjust)
         if (prepared) {
             // prepareVideo throws while previewing; only re-select the camera.
@@ -106,7 +139,10 @@ class StreamManager(private val context: Context) : ConnectChecker {
     }
 
     fun switchCamera() {
-        (stream.videoSource as? Camera2Source)?.switchCamera()
+        val src = stream.videoSource as? Camera2Source ?: return
+        src.switchCamera()
+        wantFront = src.getCameraFacing() == CameraHelper.Facing.FRONT
+        zoomLevel = 1f
     }
 
     /** Pinch zoom: clamps [level] to the camera's range and returns the zoom applied. */
@@ -115,6 +151,7 @@ class StreamManager(private val context: Context) : ConnectChecker {
         val range = src.getZoomRange()
         val z = level.coerceIn(range.lower, range.upper)
         src.setZoom(z)
+        zoomLevel = z
         return z
     }
 
@@ -194,6 +231,8 @@ class StreamManager(private val context: Context) : ConnectChecker {
         } else {
             layers[id] = Layer(png, widthPct, anchor, xPct, yPct)
         }
+        // During a replay only the replay badge is drawn; other layers wait for the camera.
+        if (replaying) { if (id == REPLAY_LAYER) showOnlyLayer(REPLAY_LAYER); return }
         rebuildLayers()
     }
 
@@ -256,14 +295,157 @@ class StreamManager(private val context: Context) : ConnectChecker {
         if (!prepared) throw IllegalStateException("PREVIEW_NOT_READY: call initPreview first")
         if (!stream.isOnPreview) throw IllegalStateException("PREVIEW_NOT_BOUND: preview surface not attached")
         rebuildLayers()
+        bitrateAdapter.reset()
+        currentBitrate = maxBitrate
+        runCatching { stream.setVideoBitrateOnFly(maxBitrate) }
         stream.startStream(url)
     }
 
     fun stopStream() {
+        stopReplayBuffer()
         if (stream.isStreaming) stream.stopStream()
     }
 
+    // ── Instant replay ──
+
+    /** Starts keeping the last seconds of the outgoing video. Call once the stream is connected. */
+    fun startReplayBuffer(): Boolean {
+        if (!prepared || !stream.isStreaming) return false
+        replayBuffer = true
+        if (segFile == null && !replaying) startSegment()
+        return true
+    }
+
+    fun stopReplayBuffer() {
+        replayBuffer = false
+        main.removeCallbacks(rotate)
+        if (replaying) endReplay(notify = true)
+        runCatching { if (stream.isRecording) stream.stopRecord() }
+        segFile = null
+        finished.clear()
+        replayDir.listFiles()?.forEach { it.delete() }
+    }
+
+    private fun startSegment() {
+        if (!replayBuffer || replaying || !stream.isStreaming) return
+        // Three file names in turn: the one being written and the two newest finished ones.
+        val f = File(replayDir, "seg${segIndex++ % 3}.mp4")
+        finished.remove(f)
+        f.delete()
+        try {
+            stream.startRecord(f.absolutePath, listener = recordListener)
+            segFile = f
+        } catch (t: Throwable) {
+            Log.w(TAG, "replay record failed", t)
+            segFile = null
+            return
+        }
+        main.removeCallbacks(rotate)
+        main.postDelayed(rotate, SEGMENT_MS)
+    }
+
+    private fun finishSegment() {
+        main.removeCallbacks(rotate)
+        val f = segFile ?: return
+        segFile = null
+        runCatching { if (stream.isRecording) stream.stopRecord() }
+        finished.addLast(f)
+        while (finished.size > 2) finished.removeFirst()
+    }
+
+    private fun rotateSegment() {
+        finishSegment()
+        startSegment()
+    }
+
+    /**
+     * Plays the last [seconds] of the stream into the stream itself, at [speed] (1.0 = normal,
+     * 0.5 = slow motion). Only the overlay named "replay" stays on top during the replay.
+     * Returns false when nothing is recorded yet. Ends with a "replayEnded" event.
+     */
+    fun playReplay(seconds: Int, speed: Float): Boolean {
+        if (replaying || !replayBuffer || !stream.isStreaming) return false
+        if (segFile == null && finished.isEmpty()) return false
+        finishSegment()
+        replaying = true
+        // Give the muxer a moment to finish writing the file.
+        main.postDelayed({ beginReplay(seconds, speed) }, 350)
+        return true
+    }
+
+    private fun durationMs(f: File): Long {
+        if (!f.exists() || f.length() < 1024) return 0
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(f.absolutePath)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
+        } catch (_: Throwable) { 0 } finally { runCatching { r.release() } }
+    }
+
+    private fun beginReplay(seconds: Int, speed: Float) {
+        if (!replaying) return
+        var remaining = seconds * 1000L
+        val clips = ArrayDeque<Pair<File, Long>>()
+        for (f in finished.reversed()) {
+            if (remaining <= 0) break
+            val d = durationMs(f)
+            if (d <= 0) continue
+            if (d <= remaining) { clips.addFirst(f to 0L); remaining -= d }
+            else { clips.addFirst(f to (d - remaining)); remaining = 0 }
+        }
+        if (clips.isEmpty()) {
+            replaying = false
+            emit(mapOf("type" to "replayEnded", "reason" to "empty"))
+            startSegment()
+            return
+        }
+        showOnlyLayer(REPLAY_LAYER)
+        try {
+            stream.changeVideoSource(ReplaySource(clips.toList(), speed) { main.post { endReplay(notify = true) } })
+            emit(mapOf("type" to "replayStarted", "ms" to (seconds * 1000L - remaining)))
+        } catch (t: Throwable) {
+            Log.w(TAG, "replay start failed", t)
+            endReplay(notify = true)
+        }
+    }
+
+    /** Ends a running replay early (the camera comes back). */
+    fun stopReplay() { if (replaying) endReplay(notify = true) }
+
+    private fun endReplay(notify: Boolean) {
+        if (!replaying) return
+        replaying = false
+        try {
+            val cam = Camera2Source(context)
+            stream.changeVideoSource(cam)
+            val front = wantFront
+            val zoom = zoomLevel
+            main.postDelayed({
+                val src = stream.videoSource as? Camera2Source ?: return@postDelayed
+                if (front && src.getCameraFacing() != CameraHelper.Facing.FRONT) src.switchCamera()
+                if (zoom > 1f) runCatching { val r = src.getZoomRange(); src.setZoom(zoom.coerceIn(r.lower, r.upper)) }
+            }, 600)
+        } catch (t: Throwable) {
+            Log.e(TAG, "camera return failed", t)
+            emitError("CAMERA_RETURN_FAILED", t.message)
+        }
+        rebuildLayers()
+        if (notify) emit(mapOf("type" to "replayEnded"))
+        startSegment()
+    }
+
+    /** Detaches every overlay filter except [id] (the layers are kept and come back with rebuildLayers). */
+    private fun showOnlyLayer(id: String) {
+        layers.values.forEach { l -> l.filter?.let { runCatching { stream.getGlInterface().removeFilter(it) } }; l.filter = null }
+        val keep = layers[id] ?: return
+        val filter = ImageObjectFilterRender()
+        stream.getGlInterface().addFilter(0, filter)
+        applyTransform(filter, keep)
+        keep.filter = filter
+    }
+
     fun release() {
+        runCatching { stopReplayBuffer() }
         runCatching { if (stream.isStreaming) stream.stopStream() }
         runCatching { if (stream.isOnPreview) stream.stopPreview() }
         runCatching { stream.release() }
@@ -277,7 +459,12 @@ class StreamManager(private val context: Context) : ConnectChecker {
     override fun onConnectionSuccess() = emit(mapOf("type" to "connected"))
     override fun onConnectionFailed(reason: String) =
         emit(mapOf("type" to "disconnected", "reason" to reason))
-    override fun onNewBitrate(bitrate: Long) {}
+    override fun onNewBitrate(bitrate: Long) {
+        val congested = runCatching { stream.getStreamClient().hasCongestion() }.getOrDefault(false)
+        runCatching { bitrateAdapter.adaptBitrate(bitrate, congested) }
+        emit(mapOf("type" to "stats", "bitrate" to bitrate, "target" to currentBitrate.toLong(),
+            "max" to maxBitrate.toLong(), "congested" to congested))
+    }
     override fun onDisconnect() =
         emit(mapOf("type" to "disconnected", "reason" to "Server closed connection"))
     override fun onAuthError() = emitError("AUTH_ERROR", "Authentication failed")
@@ -285,5 +472,8 @@ class StreamManager(private val context: Context) : ConnectChecker {
 
     companion object {
         private const val TAG = "RtmpScoreboardStreamer"
+        private const val SEGMENT_MS = 15_000L
+        /** The overlay id that stays visible during a replay (the REPLAY badge). */
+        const val REPLAY_LAYER = "replay"
     }
 }

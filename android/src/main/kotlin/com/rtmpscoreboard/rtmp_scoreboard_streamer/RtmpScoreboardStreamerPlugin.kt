@@ -104,6 +104,22 @@ class RtmpScoreboardStreamerPlugin : FlutterPlugin, MethodCallHandler {
                     mgr().clearOverlays()
                     result.success(null)
                 }
+                "replaySupported" -> result.success(true)
+                "startReplayBuffer" -> result.success(mgr().startReplayBuffer())
+                "stopReplayBuffer" -> {
+                    mgr().stopReplayBuffer()
+                    result.success(null)
+                }
+                "playReplay" -> result.success(
+                    mgr().playReplay(
+                        call.argument<Int>("seconds") ?: 20,
+                        (call.argument<Double>("speed") ?: 1.0).toFloat(),
+                    )
+                )
+                "stopReplay" -> {
+                    mgr().stopReplay()
+                    result.success(null)
+                }
                 "release" -> {
                     manager?.release()
                     manager = null
